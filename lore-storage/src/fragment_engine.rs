@@ -429,10 +429,12 @@ mod tests {
     async fn fragment_task_failure_is_normal_and_still_joins_every_task() {
         let completed = Arc::new(AtomicUsize::new(0));
         let mut tasks = JoinSet::<FragmentTaskResult>::new();
-        tasks.spawn(async { Err(StorageError::internal("expected task failure")) });
+        lore_base::lore_spawn!(tasks, async {
+            Err(StorageError::internal("expected task failure"))
+        });
         for chunk_index in [0, 2] {
             let completed = completed.clone();
-            tasks.spawn(async move {
+            lore_base::lore_spawn!(tasks, async move {
                 tokio::task::yield_now().await;
                 completed.fetch_add(1, Ordering::SeqCst);
                 Ok((

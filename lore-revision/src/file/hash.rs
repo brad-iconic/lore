@@ -7,7 +7,6 @@ use lore_error_set::prelude::*;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::error::LoreResultExt;
 use crate::errors::InvalidArguments;
 use crate::event;
 use crate::event::EventError;
@@ -16,7 +15,6 @@ use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::Hash;
 use crate::repository::RepositoryContext;
-use crate::util;
 
 #[error_set]
 pub enum HashError {
@@ -46,33 +44,45 @@ pub struct LoreFileHashEventData {
     pub hash: Hash,
 }
 
+fn file_hash_event_data(
+    path: impl AsRef<Path>,
+    observed: lore_storage::file_hash::ObservedFileHash,
+) -> LoreFileHashEventData {
+    LoreFileHashEventData {
+        path: LoreString::from_path(path),
+        size: observed.size,
+        hash: observed.hash,
+    }
+}
+
 pub async fn hash(
-    repository: Arc<RepositoryContext>,
+    _repository: Arc<RepositoryContext>,
     path: impl AsRef<Path>,
 ) -> Result<Hash, HashError> {
-    let metadata = tokio::fs::metadata(path.as_ref())
-        .await
-        .emit_map_err(InvalidArguments {
-            reason: "path does not exist or is not accessible".into(),
-        })?;
-    if !metadata.is_file() {
-        return Err(InvalidArguments {
-            reason: "path is not a file".into(),
-        }
-        .into());
-    }
-
     // TODO(mjansson): If this is a file in the repository, get the current address
-    let hash = immutable::hash_file(repository.clone(), path.as_ref(), None, None)
+    let observed = immutable::hash_file_observed(path.as_ref())
         .await
         .internal("hashing file")?;
 
-    event::LoreEvent::FileHash(LoreFileHashEventData {
-        path: LoreString::from_path(path),
-        size: util::fs::file_size(&metadata),
-        hash,
-    })
-    .send();
+    event::LoreEvent::FileHash(file_hash_event_data(path, observed)).send();
 
-    Ok(hash)
+    Ok(observed.hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_hash_event_uses_exact_observed_size_and_hash() {
+        let observed = lore_storage::file_hash::ObservedFileHash {
+            hash: Hash::from([0xA5; 32]),
+            size: 123_456,
+        };
+
+        let event = file_hash_event_data("asset.bin", observed);
+
+        assert_eq!(event.size, observed.size);
+        assert_eq!(event.hash, observed.hash);
+    }
 }

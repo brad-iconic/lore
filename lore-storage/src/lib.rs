@@ -5,6 +5,7 @@ pub mod concurrency;
 pub mod defragment;
 pub mod error;
 pub mod errors;
+pub mod file_hash;
 pub mod fragment_engine;
 pub mod fragment_flags;
 pub mod fs_util;

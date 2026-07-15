@@ -435,6 +435,14 @@ pub async fn hash_file(
     .forward("hashing file")
 }
 
+pub async fn hash_file_observed(
+    path: impl AsRef<Path>,
+) -> Result<lore_storage::file_hash::ObservedFileHash, ImmutableError> {
+    lore_storage::file_hash::hash_file_observed(path)
+        .await
+        .forward("hashing observed file")
+}
+
 // ---------------------------------------------------------------------------
 // Cache and query helpers
 // ---------------------------------------------------------------------------
