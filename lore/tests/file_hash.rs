@@ -7,6 +7,8 @@ mod test_util;
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::process::Stdio;
     use std::sync::Mutex;
@@ -155,6 +157,34 @@ mod tests {
             .collect()
     }
 
+    fn stress_expected_observations(repository: &Path) -> Vec<(u64, Hash)> {
+        let fixtures = [
+            Vec::new(),
+            deterministic_bytes(1024, 0x3333),
+            deterministic_bytes(3 * 1024 * 1024 + 19, 0x1111),
+            deterministic_bytes(3 * 1024 * 1024 + 19, 0x2222),
+            {
+                let mut grown = deterministic_bytes(3 * 1024 * 1024 + 19, 0x1111);
+                grown.extend_from_slice(&deterministic_bytes(1024, 0x3333));
+                grown
+            },
+        ];
+
+        fixtures
+            .into_iter()
+            .enumerate()
+            .map(|(index, content)| {
+                let path = repository.join(format!("hash-stress-expected-{index}.bin"));
+                std::fs::write(&path, content).expect("write expected stress fixture");
+                let observed = lore_revision::lore::runtime()
+                    .block_on(lore_storage::file_hash::hash_file_observed(&path))
+                    .expect("hash expected stress fixture");
+                std::fs::remove_file(path).expect("remove expected stress fixture");
+                (observed.size, observed.hash)
+            })
+            .collect()
+    }
+
     fn assert_closed_success(captured: &Captured, expected_size: u64) {
         assert_eq!(captured.file_hashes.len(), 1);
         assert_eq!(captured.file_hashes[0].0, expected_size);
@@ -203,13 +233,16 @@ mod tests {
             return;
         };
         let path = std::env::var_os("LORE_HASH_STRESS_PATH").expect("stress path");
+        let repository = PathBuf::from(repository);
         let globals = LoreGlobalArgs {
-            repository_path: std::path::PathBuf::from(repository).into(),
+            repository_path: repository.clone().into(),
             offline: 1,
             identity: "file-hash-stress".into(),
             ..Default::default()
         };
         let path = std::path::PathBuf::from(path);
+        let expected_observations = std::env::var_os("LORE_HASH_STRESS_EXACT_OBSERVATIONS")
+            .map(|_| stress_expected_observations(&repository));
         let mut successes = 0usize;
         let mut errors = 0usize;
 
@@ -221,6 +254,13 @@ mod tests {
             if result == 0 {
                 assert_eq!(captured.complete_statuses, [0]);
                 assert_eq!(captured.file_hashes.len(), 1, "one FileHash on success");
+                if let Some(expected_observations) = &expected_observations {
+                    assert!(
+                        expected_observations.contains(&captured.file_hashes[0]),
+                        "successful observation must be an exact installed file version"
+                    );
+                }
+                assert_eq!(captured.order, ["file_hash", "complete", "end"]);
                 successes += 1;
             } else {
                 assert_ne!(captured.complete_statuses[0], 0);
@@ -252,6 +292,7 @@ mod tests {
             .arg("--nocapture")
             .env("LORE_HASH_STRESS_REPOSITORY", dir.path())
             .env("LORE_HASH_STRESS_PATH", &path)
+            .env("LORE_HASH_STRESS_EXACT_OBSERVATIONS", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -268,33 +309,41 @@ mod tests {
                 let _ = child.wait();
                 panic!("hash stress child timeout");
             }
+            let replacement = dir.path().join(format!("replacement-{iteration}.bin"));
             match iteration % 6 {
-                0 => std::fs::write(&path, &large).expect("write large"),
+                0 => std::fs::write(&replacement, &large).expect("write large"),
                 1 => {
+                    std::fs::write(&replacement, &large).expect("write pre-truncate large");
                     std::fs::OpenOptions::new()
                         .write(true)
-                        .open(&path)
+                        .open(&replacement)
                         .expect("open truncate target")
                         .set_len(0)
                         .expect("truncate empty");
                 }
-                2 => std::fs::write(&path, &small).expect("write small"),
-                3 => std::fs::write(&path, &same_size).expect("same-size overwrite"),
+                2 => {
+                    std::fs::write(&replacement, &large).expect("write pre-shrink large");
+                    std::fs::write(&replacement, &small).expect("shrink to small");
+                }
+                3 => {
+                    std::fs::write(&replacement, &small).expect("write pre-grow small");
+                    std::fs::write(&replacement, &large).expect("grow to large");
+                }
                 4 => {
-                    let replacement = dir.path().join("replacement.bin");
-                    std::fs::write(&replacement, &large).expect("write replacement");
-                    let _ = std::fs::remove_file(&path);
-                    std::fs::rename(&replacement, &path).expect("replace path");
+                    std::fs::write(&replacement, &large).expect("write same-size original");
+                    std::fs::write(&replacement, &same_size).expect("same-size overwrite");
                 }
                 _ => {
+                    std::fs::write(&replacement, &large).expect("write append base");
                     let mut writer = std::fs::OpenOptions::new()
                         .append(true)
-                        .create(true)
-                        .open(&path)
+                        .open(&replacement)
                         .expect("open grow target");
                     writer.write_all(&small).expect("grow target");
                 }
             }
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&replacement, &path).expect("install complete replacement");
             iteration += 1;
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -307,6 +356,86 @@ mod tests {
         assert!(
             output.status.success(),
             "abnormal child exit {output:?}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("STRESS_OK"),
+            "missing terminal evidence: {stdout}\n{stderr}"
+        );
+        assert!(!stdout.contains("panicked") && !stderr.contains("panicked"));
+        assert!(iteration > 0, "parent performed no concurrent mutations");
+    }
+
+    #[serial]
+    #[test]
+    fn parent_child_in_place_mutation_stress_never_aborts_or_loses_terminal_evidence() {
+        let dir = TempDir::new("lore-file-hash-in-place-process-stress-");
+        let _globals = lore_revision::lore::runtime().block_on(create_repository(dir.path()));
+        let path = dir.path().join("asset.bin");
+        let large = deterministic_bytes(3 * 1024 * 1024 + 19, 0x4111);
+        let same_size = deterministic_bytes(large.len(), 0x4222);
+        let small = deterministic_bytes(1024, 0x4333);
+        std::fs::write(&path, &large).expect("write initial stress asset");
+
+        let mut child = Command::new(std::env::current_exe().expect("current test executable"))
+            .arg("--exact")
+            .arg("tests::ffi_child_hash_stress")
+            .arg("--nocapture")
+            .env("LORE_HASH_STRESS_REPOSITORY", dir.path())
+            .env("LORE_HASH_STRESS_PATH", &path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn in-place hash stress child");
+        let started = Instant::now();
+        let mut iteration = 0usize;
+
+        loop {
+            if child.try_wait().expect("poll stress child").is_some() {
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(30) {
+                child.kill().expect("kill timed-out hash stress child");
+                let _ = child.wait();
+                panic!("in-place hash stress child timeout");
+            }
+            match iteration % 6 {
+                0 => std::fs::write(&path, &large).expect("write large"),
+                1 => {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .expect("open truncate target")
+                        .set_len(0)
+                        .expect("truncate empty");
+                }
+                2 => std::fs::write(&path, &small).expect("shrink to small"),
+                3 => std::fs::write(&path, &large).expect("grow to large"),
+                4 => std::fs::write(&path, &same_size).expect("same-size overwrite"),
+                _ => {
+                    let mut writer = std::fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(&path)
+                        .expect("open append target");
+                    writer.write_all(&small).expect("append target");
+                    let replacement = dir.path().join("in-place-replacement.bin");
+                    std::fs::write(&replacement, &large).expect("write replacement");
+                    let _ = std::fs::remove_file(&path);
+                    std::fs::rename(&replacement, &path).expect("replace live path");
+                }
+            }
+            iteration += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let output = child
+            .wait_with_output()
+            .expect("collect in-place stress child output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "abnormal in-place child exit {output:?}\n{stderr}"
         );
         assert!(
             stdout.contains("STRESS_OK"),

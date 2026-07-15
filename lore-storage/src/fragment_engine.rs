@@ -504,6 +504,10 @@ mod tests {
         .expect("single-fragment write");
 
         assert_eq!(address.hash, expected_hash);
+        assert_eq!(
+            address.hash.to_string(),
+            "db2c80ab2ab1bd627b4741e62f8ce33acedac338499946645ad0d9d35251e123"
+        );
         assert_eq!(fragment.size_content, content.len() as u64);
         assert_eq!(fragment.flags & FragmentFlags::PayloadFragmented.bits(), 0);
     }
@@ -591,6 +595,10 @@ mod tests {
             hash::hash_slice(expected_top_payload.as_ref())
         );
         assert_eq!(
+            address.hash.to_string(),
+            "6c4d1b65e2cf9194abc5d96eec4ed40a426c7fe2bd774ba418c547d7e69c8014"
+        );
+        assert_eq!(
             fragment.size_payload as usize,
             expected_top_payload.as_ref().len()
         );
@@ -607,5 +615,13 @@ mod tests {
         let serialized = VecBytes(vec![reference]);
 
         assert_eq!(serialized.as_ref(), reference.as_bytes());
+        assert_eq!(
+            serialized.as_ref(),
+            &[
+                0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB,
+                0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB,
+                0xAB, 0xAB, 0xAB, 0xAB, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+            ]
+        );
     }
 }

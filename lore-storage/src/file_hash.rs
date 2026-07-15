@@ -6,11 +6,13 @@ use std::path::Path;
 
 use fastcdc::v2020::Normalization;
 use fastcdc::v2020::StreamCDC;
+use lore_error_set::prelude::*;
 use zerocopy::IntoBytes;
 
 use crate::FRAGMENT_SIZE_EXPECTED;
 use crate::FRAGMENT_SIZE_MINIMUM;
 use crate::FRAGMENT_SIZE_THRESHOLD;
+use crate::concurrency::file_count_limit_acquire;
 use crate::error::StorageError;
 use crate::hash;
 use crate::types::FragmentReference;
@@ -65,7 +67,7 @@ fn hash_reader_observed(reader: impl Read) -> Result<ObservedFileHash, StorageEr
     );
     let mut references = Vec::new();
     let mut size = 0u64;
-    let mut direct_hasher = blake3::Hasher::new();
+    let mut direct_hasher = Some(blake3::Hasher::new());
 
     for chunk in chunker {
         let chunk =
@@ -75,7 +77,14 @@ fn hash_reader_observed(reader: impl Read) -> Result<ObservedFileHash, StorageEr
         size = size
             .checked_add(length)
             .ok_or_else(|| StorageError::internal("file hash byte count overflow"))?;
-        direct_hasher.update(&chunk.data);
+        if size <= FRAGMENT_SIZE_THRESHOLD as u64 {
+            direct_hasher
+                .as_mut()
+                .expect("direct hasher exists below threshold")
+                .update(&chunk.data);
+        } else {
+            direct_hasher = None;
+        }
         references.push(FragmentReference {
             hash: hash::hash_slice(&chunk.data),
             offset_content: chunk.offset,
@@ -84,9 +93,11 @@ fn hash_reader_observed(reader: impl Read) -> Result<ObservedFileHash, StorageEr
 
     let hash = match (size, references.as_slice()) {
         (0, _) => Hash::default(),
-        (size, _) if size <= FRAGMENT_SIZE_THRESHOLD as u64 => {
-            direct_hasher.finalize().as_bytes().into()
-        }
+        (size, _) if size <= FRAGMENT_SIZE_THRESHOLD as u64 => direct_hasher
+            .expect("direct hasher exists at or below threshold")
+            .finalize()
+            .as_bytes()
+            .into(),
         (_, [only]) => only.hash,
         _ => hash_fragment_reference_list(references, size),
     };
@@ -96,6 +107,9 @@ fn hash_reader_observed(reader: impl Read) -> Result<ObservedFileHash, StorageEr
 
 /// Hash one filesystem observation through a single opened file handle.
 pub async fn hash_file_observed(path: impl AsRef<Path>) -> Result<ObservedFileHash, StorageError> {
+    let _count_permit = file_count_limit_acquire()
+        .await
+        .forward::<StorageError>("permit failed")?;
     let path = path.as_ref().to_path_buf();
     lore_base::lore_spawn_blocking!(move || {
         let file = std::fs::File::open(&path).map_err(|err| {
@@ -128,6 +142,7 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::Barrier;
 
     use super::*;
     use crate::fragment_engine::write_fragmented;
@@ -217,6 +232,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fixed_seed_pseudorandom_streams_match_full_buffer_lore_hash() {
+        let (_dir, store) = make_test_store().await;
+        let fixtures = [
+            (FRAGMENT_SIZE_MINIMUM - 1, 0x7A11_CE01),
+            (FRAGMENT_SIZE_MINIMUM, 0x7A11_CE02),
+            (FRAGMENT_SIZE_EXPECTED - 1, 0x7A11_CE03),
+            (FRAGMENT_SIZE_EXPECTED, 0x7A11_CE04),
+            (FRAGMENT_SIZE_THRESHOLD + 17, 0x7A11_CE05),
+            (5 * 1024 * 1024 + 333, 0x7A11_CE06),
+        ];
+
+        for (size, seed) in fixtures {
+            let content = deterministic_bytes(size, seed);
+
+            let expected = full_buffer_hash(store.clone(), &content).await;
+            let observed = hash_reader_observed(Cursor::new(&content)).expect("streaming hash");
+
+            assert_eq!(observed.hash, expected, "seed {seed:#x}, size {size}");
+            assert_eq!(observed.size, size as u64, "seed {seed:#x}");
+        }
+    }
+
+    #[tokio::test]
     async fn recursive_fragment_list_component_matches_existing_lore_algorithm() {
         let (_dir, store) = make_test_store().await;
         let references_per_chunk =
@@ -260,6 +298,51 @@ mod tests {
         assert_ne!(observed.size, earlier_size);
         assert_eq!(observed.size, content.len() as u64);
         assert_eq!(observed.hash, hash::hash_slice(&content));
+    }
+
+    #[test]
+    fn barrier_controlled_reader_reports_the_exact_sequence_it_returned() {
+        struct BarrierReader {
+            first: Cursor<Vec<u8>>,
+            second: Cursor<Vec<u8>>,
+            before_second: Arc<Barrier>,
+            reading_second: bool,
+        }
+
+        impl Read for BarrierReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if !self.reading_second {
+                    let read = self.first.read(buffer)?;
+                    if read != 0 {
+                        return Ok(read);
+                    }
+                    self.reading_second = true;
+                    self.before_second.wait();
+                }
+                self.second.read(buffer)
+            }
+        }
+
+        let first = deterministic_bytes(73_111, 0xA11CE);
+        let second = deterministic_bytes(91_337, 0xB0B);
+        let mut exact_sequence = first.clone();
+        exact_sequence.extend_from_slice(&second);
+        let before_second = Arc::new(Barrier::new(2));
+        let reader = BarrierReader {
+            first: Cursor::new(first),
+            second: Cursor::new(second),
+            before_second: before_second.clone(),
+            reading_second: false,
+        };
+
+        let hashing = std::thread::spawn(move || {
+            hash_reader_observed(reader).expect("barrier-controlled stream hash")
+        });
+        before_second.wait();
+        let observed = hashing.join().expect("hash thread");
+
+        assert_eq!(observed.size, exact_sequence.len() as u64);
+        assert_eq!(observed.hash, hash::hash_slice(&exact_sequence));
     }
 
     #[tokio::test]
