@@ -4,9 +4,9 @@ use std::cmp::min;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use bytes::BytesMut;
 use lore_transport::StorageSession;
 use tokio::task::JoinSet;
+use zerocopy::FromZeros;
 
 use crate::compress::FRAGMENT_SIZE_THRESHOLD;
 use crate::concurrency::FRAGMENT_SIZE_EXPECTED;
@@ -22,7 +22,40 @@ use crate::types::Context;
 use crate::types::Fragment;
 use crate::types::FragmentReference;
 use crate::types::Partition;
+use crate::types::VecBytes;
 use crate::write::store_fragment;
+
+type FragmentTaskResult = Result<(usize, usize, Address), StorageError>;
+
+async fn collect_fragment_references(
+    mut tasks: JoinSet<FragmentTaskResult>,
+) -> Result<Vec<FragmentReference>, StorageError> {
+    let mut references = vec![FragmentReference::default(); tasks.len()];
+    let mut failure = None;
+
+    while let Some(result) = tasks.join_next().await {
+        match result
+            .map_err(|err| StorageError::internal_with_context(err, "task failure"))
+            .and_then(|result| result)
+        {
+            Ok((chunk_index, chunk_content_offset, chunk_address)) => {
+                references[chunk_index] = FragmentReference {
+                    hash: chunk_address.hash,
+                    offset_content: chunk_content_offset as u64,
+                };
+            }
+            Err(err) => {
+                failure = failure.or(Some(err));
+            }
+        }
+    }
+
+    if let Some(err) = failure {
+        Err(err)
+    } else {
+        Ok(references)
+    }
+}
 
 /// Splits content into fragments using `FastCDC` and stores them via
 /// [`store_fragment`].
@@ -41,10 +74,20 @@ pub async fn write_fragmented(
     remote_session: Option<Arc<StorageSession>>,
     tracker: Option<Arc<crate::write_tracker::WriteTracker>>,
 ) -> Result<(Address, Fragment), StorageError> {
+    if buffer.is_empty() {
+        return Ok((
+            Address {
+                context,
+                hash: crate::Hash::new_zeroed(),
+            },
+            Fragment::new_zeroed(),
+        ));
+    }
+
     // Raw data, use content defined chunking with FastCDC
     let size = buffer.len();
     let mut chunk_offset = 0usize;
-    let mut tasks = JoinSet::<Result<(usize, usize, Address), StorageError>>::new();
+    let mut tasks = JoinSet::<FragmentTaskResult>::new();
     let mut chunk_index = 0usize;
 
     let chunker = Arc::new({
@@ -161,38 +204,7 @@ pub async fn write_fragmented(
     drop(chunker);
     drop(buffer);
 
-    let mut list_buffer =
-        BytesMut::with_capacity(tasks.len() * std::mem::size_of::<FragmentReference>());
-    let list = unsafe {
-        std::slice::from_raw_parts_mut(
-            list_buffer.as_mut_ptr().cast::<FragmentReference>(),
-            tasks.len(),
-        )
-    };
-
-    let mut failure = None;
-    while let Some(result) = tasks.join_next().await {
-        match result
-            .map_err(|e| StorageError::internal_with_context(e, "task failure"))
-            .and_then(|r| r)
-        {
-            Ok((chunk_index, chunk_content_offset, chunk_address)) => {
-                list[chunk_index].hash = chunk_address.hash;
-                list[chunk_index].offset_content = chunk_content_offset as u64;
-            }
-            Err(err) => {
-                failure = failure.or(Some(err));
-            }
-        }
-    }
-
-    if let Some(err) = failure {
-        return Err(err);
-    }
-
-    unsafe {
-        list_buffer.set_len(list_buffer.capacity());
-    }
+    let list = collect_fragment_references(tasks).await?;
 
     // This never needs to be cloned, it's a unique immutable buffer
     let mut flags = flags;
@@ -202,7 +214,7 @@ pub async fn write_fragmented(
         store,
         partition,
         context,
-        list_buffer.freeze(),
+        Bytes::from_owner(VecBytes(list)),
         size,
         flags,
         hash_only,
@@ -254,7 +266,7 @@ async fn write_fragmentlist_impl(
         }
     } else {
         // Fixed size chunking for fragment list
-        let mut tasks = JoinSet::<Result<(usize, usize, Address), StorageError>>::new();
+        let mut tasks = JoinSet::<FragmentTaskResult>::new();
         let mut chunk_index = 0usize;
         let mut chunk_offset = 0;
         let mut chunk_content_offset = 0;
@@ -321,39 +333,8 @@ async fn write_fragmentlist_impl(
         }
         drop(buffer);
 
-        let mut list_buffer =
-            BytesMut::with_capacity(tasks.len() * std::mem::size_of::<FragmentReference>());
-        let list = unsafe {
-            std::slice::from_raw_parts_mut(
-                list_buffer.as_mut_ptr().cast::<FragmentReference>(),
-                tasks.len(),
-            )
-        };
-
-        let mut failure = None;
-        while let Some(result) = tasks.join_next().await {
-            match result
-                .map_err(|e| StorageError::internal_with_context(e, "task failure"))
-                .and_then(|r| r)
-            {
-                Ok((chunk_index, chunk_content_offset, chunk_address)) => {
-                    list[chunk_index].hash = chunk_address.hash;
-                    list[chunk_index].offset_content = chunk_content_offset as u64;
-                }
-                Err(err) => {
-                    failure = failure.or(Some(err));
-                }
-            }
-        }
-
-        if let Some(err) = failure {
-            return Err(err);
-        }
-
-        unsafe {
-            list_buffer.set_len(list_buffer.capacity());
-        }
-        let buffer = list_buffer.freeze();
+        let list = collect_fragment_references(tasks).await?;
+        let buffer = Bytes::from_owner(VecBytes(list));
 
         write_fragmentlist(
             store,
@@ -406,4 +387,223 @@ where
     T: ?Sized,
 {
     unsafe { &*(data as *const T) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use zerocopy::FromZeros;
+    use zerocopy::IntoBytes;
+
+    use super::*;
+    use crate::local::immutable_store::ImmutableStoreSettings;
+    use crate::local::immutable_store::LocalImmutableStore;
+    use crate::test_util::TempDir;
+
+    async fn make_test_store() -> (TempDir, Arc<dyn ImmutableStore>) {
+        let dir = TempDir::new("lore-storage-fragment-engine-test-");
+        let store = LocalImmutableStore::new(
+            Some(PathBuf::from(dir.as_ref())),
+            ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("create test store");
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn collecting_zero_fragment_tasks_returns_an_initialized_empty_list() {
+        let tasks = JoinSet::<FragmentTaskResult>::new();
+
+        let references = collect_fragment_references(tasks)
+            .await
+            .expect("zero tasks must return normally");
+
+        assert!(references.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fragment_task_failure_is_normal_and_still_joins_every_task() {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut tasks = JoinSet::<FragmentTaskResult>::new();
+        tasks.spawn(async { Err(StorageError::internal("expected task failure")) });
+        for chunk_index in [0, 2] {
+            let completed = completed.clone();
+            tasks.spawn(async move {
+                tokio::task::yield_now().await;
+                completed.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    chunk_index,
+                    chunk_index * 64,
+                    Address {
+                        context: Context::from([0x91; 16]),
+                        hash: hash::hash_slice(&[chunk_index as u8]),
+                    },
+                ))
+            });
+        }
+
+        let error = collect_fragment_references(tasks)
+            .await
+            .expect_err("one task is expected to fail");
+
+        assert!(format!("{error:?}").contains("expected task failure"));
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn empty_fragmented_input_returns_zero_sentinel() {
+        let (_dir, store) = make_test_store().await;
+        let context = Context::from([0x11; 16]);
+
+        let (address, fragment) = write_fragmented(
+            store,
+            Partition::from([0x22; 16]),
+            context,
+            Bytes::new(),
+            WriteOptions::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("empty input must return normally");
+
+        assert_eq!(
+            address,
+            Address {
+                context,
+                hash: crate::Hash::new_zeroed()
+            }
+        );
+        assert_eq!(fragment, Fragment::new_zeroed());
+    }
+
+    #[tokio::test]
+    async fn stable_single_fragment_retains_content_address_and_metadata() {
+        let (_dir, store) = make_test_store().await;
+        let content = Bytes::from_static(b"typed fragment buffers stay content compatible");
+        let expected_hash = hash::hash_slice(&content);
+
+        let (address, fragment) = write_fragmented(
+            store,
+            Partition::from([0x33; 16]),
+            Context::from([0x44; 16]),
+            content.clone(),
+            WriteOptions::default(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("single-fragment write");
+
+        assert_eq!(address.hash, expected_hash);
+        assert_eq!(fragment.size_content, content.len() as u64);
+        assert_eq!(fragment.flags & FragmentFlags::PayloadFragmented.bits(), 0);
+    }
+
+    #[tokio::test]
+    async fn stable_multi_fragment_retains_order_offsets_address_and_metadata() {
+        let (_dir, store) = make_test_store().await;
+        let content: Vec<u8> = (0..200).map(|index| index as u8).collect();
+        let chunk_size = 64;
+        let mut references = Vec::new();
+        for offset in (0..content.len()).step_by(chunk_size) {
+            let end = min(offset + chunk_size, content.len());
+            references.push(FragmentReference {
+                hash: hash::hash_slice(&content[offset..end]),
+                offset_content: offset as u64,
+            });
+        }
+        let expected_payload = VecBytes(references);
+        let expected_hash = hash::hash_slice(expected_payload.as_ref());
+
+        let (address, fragment) = write_fragmented(
+            store,
+            Partition::from([0x55; 16]),
+            Context::from([0x66; 16]),
+            Bytes::from(content.clone()),
+            WriteOptions::default().with_fixed_size_chunk(chunk_size),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("multi-fragment hash");
+
+        assert_eq!(address.hash, expected_hash);
+        assert_eq!(
+            fragment.size_payload as usize,
+            expected_payload.as_ref().len()
+        );
+        assert_eq!(fragment.size_content as usize, content.len());
+        assert_ne!(fragment.flags & FragmentFlags::PayloadFragmented.bits(), 0);
+    }
+
+    #[tokio::test]
+    async fn recursively_fragmented_reference_list_retains_exact_structure_and_address() {
+        let (_dir, store) = make_test_store().await;
+        let references_per_chunk =
+            FRAGMENT_SIZE_THRESHOLD / std::mem::size_of::<FragmentReference>();
+        let references: Vec<_> = (0..=references_per_chunk)
+            .map(|index| FragmentReference {
+                hash: hash::hash_slice(&(index as u64).to_le_bytes()),
+                offset_content: (index * 10) as u64,
+            })
+            .collect();
+        let content_size = references.len() * 10;
+        let serialized = VecBytes(references.clone());
+        let first_payload_size = references_per_chunk * std::mem::size_of::<FragmentReference>();
+        let top_references = vec![
+            FragmentReference {
+                hash: hash::hash_slice(&serialized.as_ref()[..first_payload_size]),
+                offset_content: 0,
+            },
+            FragmentReference {
+                hash: hash::hash_slice(&serialized.as_ref()[first_payload_size..]),
+                offset_content: references_per_chunk as u64 * 10,
+            },
+        ];
+        let expected_top_payload = VecBytes(top_references);
+
+        let (address, fragment) = write_fragmentlist(
+            store,
+            Partition::from([0x77; 16]),
+            Context::from([0x88; 16]),
+            Bytes::from_owner(serialized),
+            content_size,
+            WriteOptions::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("recursive fragment-list hash");
+
+        assert_eq!(
+            address.hash,
+            hash::hash_slice(expected_top_payload.as_ref())
+        );
+        assert_eq!(
+            fragment.size_payload as usize,
+            expected_top_payload.as_ref().len()
+        );
+        assert_eq!(fragment.size_content as usize, content_size);
+        assert_ne!(fragment.flags & FragmentFlags::PayloadFragmented.bits(), 0);
+    }
+
+    #[test]
+    fn representative_fragment_reference_bytes_match_repr_c_into_bytes() {
+        let reference = FragmentReference {
+            hash: crate::Hash::from([0xAB; 32]),
+            offset_content: 0x0102_0304_0506_0708,
+        };
+        let serialized = VecBytes(vec![reference]);
+
+        assert_eq!(serialized.as_ref(), reference.as_bytes());
+    }
 }
